@@ -20,6 +20,11 @@ const nextConfig: NextConfig = {
     ],
   },
   output: 'standalone',
+  outputFileTracingIncludes: {
+    '/': ['./index.html'],
+    '/css/[...path]': ['./css/**/*'],
+    '/js/[...path]': ['./js/**/*'],
+  },
   transpilePackages: ['motion'],
   webpack: (config, {dev}) => {
     // HMR is disabled in AI Studio via DISABLE_HMR env var.
