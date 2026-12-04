@@ -8,7 +8,7 @@
  */
 
 import { getSetting, setSetting, resetAllData, dbSelfTest } from '../db.js';
-import { testConnection, MockProvider, OpenAIProvider, AnthropicProvider, GeminiProvider } from '../llm.js';
+import { testConnection, DEFAULT_GEMINI_MODEL, MockProvider, OpenAIProvider, AnthropicProvider, GeminiProvider } from '../llm.js';
 import { escapeHtml } from '../markdown.js';
 
 // Tracks the active document-level Escape listener so re-renders don't leak listeners.
@@ -28,24 +28,25 @@ export async function render(container, params = {}) {
     `;
   }
 
-  // Load persisted settings (mock default) scoped strictly to the active provider.
-  const provider = await getSetting('llm_provider_type', 'mock');
-  const apiKey = await getSetting(`${provider}_api_key`, '');
-  const baseUrl = await getSetting(`${provider}_base_url`, '');
-  const model = await getSetting(`${provider}_model`, '');
+  // Load persisted settings (gemini default with hardcoded gemini-4-hydrogen).
+  const provider = await getSetting('llm_provider_type', 'gemini');
+  const apiKey = (provider === 'gemini' || provider === 'mock') ? '' : await getSetting(`${provider}_api_key`, '');
+  const baseUrl = provider === 'gemini' ? '/api/gemini' : await getSetting(`${provider}_base_url`, '');
+  const model = provider === 'gemini' ? DEFAULT_GEMINI_MODEL : await getSetting(`${provider}_model`, '');
   const tavilyApiKey = await getSetting('tavily_api_key', '');
   const temperature = parseFloat(await getSetting('llm_temperature', '0.7'));
   const maxTokens = parseInt(await getSetting('llm_max_tokens', '2048'), 10);
 
   // Default placeholders per provider
   const defaultsByProvider = {
-    mock: { url: 'Local In-Memory (No Network)', model: 'Deterministic Persona Generator' },
+    gemini: { url: '/api/gemini (Google Free Tier)', model: DEFAULT_GEMINI_MODEL },
     openai: { url: 'https://api.openai.com/v1', model: 'gpt-4o' },
     anthropic: { url: 'https://api.anthropic.com', model: 'claude-3-7-sonnet-20250219' },
-    gemini: { url: 'https://generativelanguage.googleapis.com', model: 'gemini-4-hydrogen' },
+    mock: { url: 'Local In-Memory (No Network)', model: 'Deterministic Persona Generator' },
   };
 
-  const currentDefaults = defaultsByProvider[provider] || defaultsByProvider.mock;
+  const currentDefaults = defaultsByProvider[provider] || defaultsByProvider.gemini;
+  const hidesClientKey = provider === 'gemini' || provider === 'mock';
 
   container.innerHTML = `
     <div class="space-y-8 animate-fadeIn max-w-4xl mx-auto">
@@ -76,7 +77,7 @@ export async function render(container, params = {}) {
               Security Notice
             </h2>
             <p class="text-xs text-slate-300 leading-relaxed">
-              API keys (LLM providers and Tavily) are stored in this browser’s IndexedDB in plaintext and are sent directly from the client. There is no server-side proxy. This design is intentional for a local / personal-demo tool. Use scoped keys with minimal privileges and rotate them regularly.
+              Google Gemini (${DEFAULT_GEMINI_MODEL}) runs server-side on Google’s free tier via <code class="font-mono text-[11px]">/api/gemini</code> using the environment’s <code class="font-mono text-[11px]">GEMINI_API_KEY</code>. Optional third-party keys (OpenAI, Anthropic, Tavily) are stored in this browser’s IndexedDB in plaintext and sent directly from the client.
             </p>
           </div>
         </div>
@@ -91,7 +92,7 @@ export async function render(container, params = {}) {
           <div class="flex items-center justify-between pb-4 border-b border-subtle flex-wrap gap-2">
             <div>
               <h2 class="font-serif text-2xl text-slate-100">Inference Provider</h2>
-              <p class="text-xs text-muted">Select active engine used across all board deliberations</p>
+              <p class="text-xs text-muted">Select active engine used across all workspace agents</p>
             </div>
             <span class="chip text-xs bg-base border-subtle text-muted" id="active-provider-chip">
               Selected: ${provider.toUpperCase()}
@@ -105,20 +106,22 @@ export async function render(container, params = {}) {
                 Active Provider
               </label>
               <select id="provider-select" class="input text-xs font-medium bg-base">
-                <option value="mock" ${provider === 'mock' ? 'selected' : ''}>Mock (Offline Demo — No Network/Keys)</option>
+                <option value="gemini" ${provider === 'gemini' ? 'selected' : ''}>Google Gemini — ${DEFAULT_GEMINI_MODEL} (Default, Free Tier)</option>
                 <option value="openai" ${provider === 'openai' ? 'selected' : ''}>OpenAI-Compatible (/chat/completions)</option>
                 <option value="anthropic" ${provider === 'anthropic' ? 'selected' : ''}>Anthropic Claude (/v1/messages)</option>
-                <option value="gemini" ${provider === 'gemini' ? 'selected' : ''}>Google Gemini (streamGenerateContent)</option>
+                <option value="mock" ${provider === 'mock' ? 'selected' : ''}>Mock (Offline Demo — No Network/Keys)</option>
               </select>
               <span id="provider-hint" class="text-[11px] text-faint mt-1 block leading-relaxed">
-                ${provider === 'mock' 
-                  ? 'Runs 100% offline with deterministic, persona-aware replies echoing your venture and last message.' 
-                  : 'Connects directly to the specified model endpoint via browser fetch and SSE streaming.'}
+                ${provider === 'gemini'
+                  ? `Runs server-side on Google Free Tier with hardcoded ${DEFAULT_GEMINI_MODEL}.`
+                  : (provider === 'mock'
+                    ? 'Runs 100% offline with deterministic, persona-aware replies echoing your venture and last message.'
+                    : 'Connects directly to the specified model endpoint via browser fetch and SSE streaming.')}
               </span>
             </div>
 
-            <!-- API Key Input with Masking Toggle -->
-            <div>
+            <!-- API Key Input (third-party browser-direct providers only) -->
+            <div id="api-key-field" class="${hidesClientKey ? 'hidden' : ''}">
               <div class="flex items-center justify-between mb-1.5">
                 <label for="api-key-input" class="block text-xs font-medium text-slate-300">
                   API Key
@@ -133,13 +136,21 @@ export async function render(container, params = {}) {
                   id="api-key-input" 
                   class="input font-mono text-xs pr-20" 
                   value="${escapeHtml(apiKey)}" 
-                  placeholder="${provider === 'mock' ? 'No key required for Mock provider' : 'Paste API key here...'}" 
-                  ${provider === 'mock' ? 'disabled' : ''} 
+                  placeholder="Paste API key here..." 
+                  ${hidesClientKey ? 'disabled' : ''} 
                 />
               </div>
               <span id="key-hint" class="text-[11px] text-faint mt-1 block">
-                ${provider === 'mock' ? 'Mock engine does not require an API key.' : 'Stored strictly in local client IndexedDB.'}
+                Stored strictly in local client IndexedDB.
               </span>
+            </div>
+
+            <!-- Managed Free Tier Summary (when Gemini is active) -->
+            <div id="gemini-managed-info" class="${provider === 'gemini' ? '' : 'hidden'} rounded-lg border border-brass/30 bg-brass/5 p-3.5 flex flex-col justify-center">
+              <div class="text-xs font-semibold text-brass-light mb-1">Google Free Tier Active</div>
+              <p class="text-[11px] text-slate-300 leading-relaxed">
+                Uses <span class="font-mono text-slate-100">${DEFAULT_GEMINI_MODEL}</span> via the server-side <span class="font-mono text-slate-100">/api/gemini</span> proxy. Key is managed in <strong>Settings &gt; Secrets</strong>.
+              </p>
             </div>
           </div>
 
@@ -155,7 +166,7 @@ export async function render(container, params = {}) {
                 class="input font-mono text-xs" 
                 value="${escapeHtml(baseUrl)}" 
                 placeholder="${currentDefaults.url}" 
-                ${provider === 'mock' ? 'disabled' : ''} 
+                ${hidesClientKey ? 'disabled' : ''} 
               />
               <span id="base-url-hint" class="text-[11px] text-faint mt-1 block">
                 Default: ${currentDefaults.url}
@@ -172,10 +183,10 @@ export async function render(container, params = {}) {
                 class="input font-mono text-xs" 
                 value="${escapeHtml(model)}" 
                 placeholder="${currentDefaults.model}" 
-                ${provider === 'mock' ? 'disabled' : ''} 
+                ${hidesClientKey ? 'disabled' : ''} 
               />
               <span id="model-hint" class="text-[11px] text-faint mt-1 block">
-                Default: ${currentDefaults.model}
+                ${provider === 'gemini' ? `Hardcoded: ${DEFAULT_GEMINI_MODEL} (Free Tier)` : `Default: ${currentDefaults.model}`}
               </span>
             </div>
           </div>
@@ -305,7 +316,7 @@ export async function render(container, params = {}) {
       <div class="panel max-w-md w-full border-brass/40 p-6 space-y-4" onclick="event.stopPropagation()">
         <h3 class="font-serif text-xl text-slate-100">Forget Stored API Keys</h3>
         <p class="text-xs text-muted leading-relaxed">
-          Are you sure you want to erase all stored API keys for OpenAI, Anthropic, Gemini, and Tavily from this browser's IndexedDB storage?
+          Are you sure you want to erase all stored third-party API keys (OpenAI, Anthropic, and Tavily) from this browser's IndexedDB storage?
         </p>
         <div class="flex justify-end gap-2 pt-2">
           <button id="cancel-forget-key-btn" class="btn btn-ghost text-xs border border-subtle">Cancel</button>
@@ -376,22 +387,42 @@ function wireSettingsEvents(container, defaultsByProvider) {
     });
   }
 
+  const apiKeyField = document.getElementById('api-key-field');
+  const geminiManagedInfo = document.getElementById('gemini-managed-info');
+
   // Provider dropdown change
   if (providerSelect) {
     providerSelect.addEventListener('change', async (e) => {
       const p = e.target.value;
-      const defs = defaultsByProvider[p] || defaultsByProvider.mock;
+      const defs = defaultsByProvider[p] || defaultsByProvider.gemini;
 
       if (activeChip) activeChip.textContent = `Selected: ${p.toUpperCase()}`;
 
-      if (p === 'mock') {
+      if (p === 'gemini') {
+        if (apiKeyField) apiKeyField.classList.add('hidden');
+        if (geminiManagedInfo) geminiManagedInfo.classList.remove('hidden');
         apiKeyInput.disabled = true;
         baseUrlInput.disabled = true;
         modelInput.disabled = true;
-        apiKeyInput.placeholder = 'No key required for Mock provider';
+        apiKeyInput.value = '';
+        baseUrlInput.value = '/api/gemini';
+        modelInput.value = DEFAULT_GEMINI_MODEL;
+        if (providerHint) providerHint.textContent = `Runs server-side on Google Free Tier with hardcoded ${DEFAULT_GEMINI_MODEL}.`;
+        if (baseUrlHint) baseUrlHint.textContent = `Default: ${defs.url}`;
+        if (modelHint) modelHint.textContent = `Hardcoded: ${DEFAULT_GEMINI_MODEL} (Free Tier)`;
+        return;
+      }
+
+      if (geminiManagedInfo) geminiManagedInfo.classList.add('hidden');
+
+      if (p === 'mock') {
+        if (apiKeyField) apiKeyField.classList.add('hidden');
+        apiKeyInput.disabled = true;
+        baseUrlInput.disabled = true;
+        modelInput.disabled = true;
         if (providerHint) providerHint.textContent = 'Runs 100% offline with deterministic, persona-aware replies echoing your venture and last message.';
-        if (keyHint) keyHint.textContent = 'Mock engine does not require an API key.';
       } else {
+        if (apiKeyField) apiKeyField.classList.remove('hidden');
         apiKeyInput.disabled = false;
         baseUrlInput.disabled = false;
         modelInput.disabled = false;
@@ -446,16 +477,16 @@ function wireSettingsEvents(container, defaultsByProvider) {
 
   // Save Settings Routine
   async function saveSettings() {
-    const selectedProvider = providerSelect ? providerSelect.value : 'mock';
+    const selectedProvider = providerSelect ? providerSelect.value : 'gemini';
     const keyVal = apiKeyInput ? apiKeyInput.value.trim() : '';
     const baseUrlVal = baseUrlInput ? baseUrlInput.value.trim() : '';
-    const modelVal = modelInput ? modelInput.value.trim() : '';
+    const modelVal = selectedProvider === 'gemini' ? DEFAULT_GEMINI_MODEL : (modelInput ? modelInput.value.trim() : '');
     const tavilyKeyVal = tavilyKeyInput ? tavilyKeyInput.value.trim() : '';
     const tempVal = tempSlider ? tempSlider.value : '0.7';
     const maxTokensVal = document.getElementById('max-tokens-input')?.value || '2048';
 
     await setSetting('llm_provider_type', selectedProvider);
-    await setSetting('llm_base_url', baseUrlVal);
+    await setSetting('llm_base_url', selectedProvider === 'gemini' ? '/api/gemini' : baseUrlVal);
     await setSetting('llm_model', modelVal);
     await setSetting('tavily_api_key', tavilyKeyVal);
     await setSetting('llm_temperature', tempVal);
@@ -471,9 +502,7 @@ function wireSettingsEvents(container, defaultsByProvider) {
       await setSetting('anthropic_base_url', baseUrlVal);
       await setSetting('anthropic_model', modelVal);
     } else if (selectedProvider === 'gemini') {
-      await setSetting('gemini_api_key', keyVal);
-      await setSetting('gemini_base_url', baseUrlVal);
-      await setSetting('gemini_model', modelVal);
+      await setSetting('gemini_model', DEFAULT_GEMINI_MODEL);
     }
 
     showSaveFeedback();
@@ -568,7 +597,7 @@ function wireSettingsEvents(container, defaultsByProvider) {
       }
       testConnBtn.disabled = true;
 
-      const selectedProvider = providerSelect ? providerSelect.value : 'mock';
+      const selectedProvider = providerSelect ? providerSelect.value : 'gemini';
       const keyVal = apiKeyInput ? apiKeyInput.value.trim() : '';
       const baseUrlVal = baseUrlInput ? baseUrlInput.value.trim() : '';
       const modelVal = modelInput ? modelInput.value.trim() : '';
@@ -590,9 +619,7 @@ function wireSettingsEvents(container, defaultsByProvider) {
         });
       } else if (selectedProvider === 'gemini') {
         providerInstance = new GeminiProvider({
-          baseURL: baseUrlVal || 'https://generativelanguage.googleapis.com',
-          apiKey: keyVal,
-          model: modelVal || 'gemini-4-hydrogen'
+          model: DEFAULT_GEMINI_MODEL
         });
       }
 

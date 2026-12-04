@@ -3,13 +3,15 @@
  * Pure Vanilla ES Module — Zero dependencies
  *
  * Implements:
- * 1. mock (Default) — Deterministic, offline, persona-aware canned responses echoing venture/phase/last message
+ * 1. gemini (Default) — Google Gemini (gemini-4-hydrogen) via server-side /api/gemini (Google Free Tier)
  * 2. openai — OpenAI-compatible /chat/completions with SSE streaming and AbortSignal
  * 3. anthropic — Anthropic /v1/messages with x-api-key & anthropic-dangerous-direct-browser-access
- * 4. gemini — Google Gemini streamGenerateContent SSE
+ * 4. mock — Deterministic, offline, persona-aware canned responses echoing venture/phase/last message
  */
 
 import { getSetting } from './db.js';
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 
 /**
  * Read an error body safely. The response body can only be consumed once, so we
@@ -26,7 +28,10 @@ async function readErrorBody(response) {
   }
   try {
     const parsed = JSON.parse(raw);
-    return parsed?.error?.message || response.statusText || raw;
+    const errMsg = typeof parsed?.error === 'string'
+      ? parsed.error
+      : parsed?.error?.message;
+    return errMsg || parsed?.message || response.statusText || raw;
   } catch (e) {
     return raw.trim() || response.statusText || 'Unknown error';
   }
@@ -644,47 +649,27 @@ export class AnthropicProvider {
 }
 
 /**
- * PROVIDER 4: Google Gemini Provider
+ * PROVIDER 4: Google Gemini Provider (Hardcoded gemini-4-hydrogen, Server-Side Free Tier)
  */
 export class GeminiProvider {
   constructor(config = {}) {
     this.name = 'gemini';
-    this.baseURL = (config.baseURL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
-    this.apiKey = config.apiKey || '';
-    this.model = config.model || 'gemini-4-hydrogen';
-    this.temperature = config.temperature !== undefined ? config.temperature : 0.7;
-    this.maxTokens = config.maxTokens || 2048;
+    this.baseURL = (config.baseURL || '/api/gemini').replace(/\/+$/, '');
+    this.model = DEFAULT_GEMINI_MODEL;
   }
 
   validateConfig() {
-    if (!this.apiKey || this.apiKey.trim() === '') {
-      return { ok: false, message: 'Gemini API key is missing. Configure it in Settings.' };
-    }
-    return { ok: true, message: `Configured for ${this.model}.` };
+    return { ok: true, message: `Configured for ${this.model} (Google Free Tier via ${this.baseURL}).` };
   }
 
-  async *stream({ system, messages, temperature, maxTokens, model, signal }) {
-    const valid = this.validateConfig();
-    if (!valid.ok) throw new Error(valid.message);
-
-    const temp = temperature !== undefined ? temperature : this.temperature;
-    const tokens = maxTokens || this.maxTokens;
-    const targetModel = (typeof model === 'string' && model.trim()) ? model.trim() : this.model;
-    const url = `${this.baseURL}/v1beta/models/${encodeURIComponent(targetModel)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.apiKey.trim())}`;
+  async *stream({ system, messages, signal }) {
+    const url = this.baseURL;
 
     const bodyPayload = {
-      contents: formatGeminiContents(messages),
-      generationConfig: {
-        temperature: temp,
-        maxOutputTokens: tokens
-      }
+      system,
+      messages,
+      stream: true,
     };
-
-    if (system) {
-      bodyPayload.systemInstruction = {
-        parts: [{ text: system }]
-      };
-    }
 
     const response = await fetch(url, {
       method: 'POST',
@@ -701,6 +686,9 @@ export class GeminiProvider {
     const chunkExtractor = (dataStr) => {
       try {
         const parsed = JSON.parse(dataStr);
+        if (typeof parsed?.text === 'string') {
+          return parsed.text;
+        }
         const parts = parsed.candidates?.[0]?.content?.parts || [];
         return parts.map(p => p.text || '').join('');
       } catch (err) {
@@ -711,10 +699,9 @@ export class GeminiProvider {
     yield* parseSSEStream(response, chunkExtractor, signal);
   }
 
-  async complete({ system, messages, temperature, maxTokens, model, signal }) {
-    const targetModel = (typeof model === 'string' && model.trim()) ? model.trim() : this.model;
+  async complete({ system, messages, signal }) {
     let full = '';
-    for await (const chunk of this.stream({ system, messages, temperature, maxTokens, model: targetModel, signal })) {
+    for await (const chunk of this.stream({ system, messages, signal })) {
       full += chunk;
     }
     return full;
@@ -732,12 +719,16 @@ export const PROVIDERS = {
 };
 
 /**
- * Resolve the active provider from stored settings (Default: mock)
+ * Resolve the active provider from stored settings (Default: gemini / gemini-4-hydrogen)
  */
 export async function getProvider(overrides = {}) {
   const requestedType = typeof overrides?.provider === 'string' ? overrides.provider.trim() : '';
-  const activeType = (requestedType || (await getSetting('llm_provider_type', 'mock')) || 'mock').toLowerCase();
+  const activeType = (requestedType || (await getSetting('llm_provider_type', 'gemini')) || 'gemini').toLowerCase();
   const modelOverride = typeof overrides?.model === 'string' && overrides.model.trim() ? overrides.model.trim() : '';
+
+  if (activeType === 'gemini') {
+    return new GeminiProvider({ model: DEFAULT_GEMINI_MODEL });
+  }
 
   if (activeType === 'openai') {
     const baseURL = await getSetting('openai_base_url', 'https://api.openai.com/v1');
@@ -757,16 +748,7 @@ export async function getProvider(overrides = {}) {
     return new AnthropicProvider({ baseURL, apiKey, model, temperature, maxTokens });
   }
 
-  if (activeType === 'gemini') {
-    const baseURL = await getSetting('gemini_base_url', 'https://generativelanguage.googleapis.com');
-    const apiKey = await getSetting('gemini_api_key', '');
-    const model = modelOverride || await getSetting('gemini_model', 'gemini-4-hydrogen');
-    const temperature = parseFloat(await getSetting('llm_temperature', '0.7'));
-    const maxTokens = parseInt(await getSetting('llm_max_tokens', '2048'), 10);
-    return new GeminiProvider({ baseURL, apiKey, model, temperature, maxTokens });
-  }
-
-  // Default: Mock Provider
+  // Fallback / explicit mock: Mock Provider
   return new MockProvider();
 }
 

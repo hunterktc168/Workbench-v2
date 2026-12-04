@@ -23,7 +23,7 @@ const NETWORK_RETRY_ATTEMPTS = 1; // one retry on transient network errors
 export async function runScout(query, onUpdate, signal) {
   const emit = typeof onUpdate === 'function' ? onUpdate : () => {};
 
-  const provider = await getSetting('llm_provider_type', 'mock');
+  const provider = await getSetting('llm_provider_type', 'gemini');
   if (provider === 'mock') {
     throw new Error('Scout requires a real LLM provider. Please configure Gemini or OpenAI in Settings.');
   }
